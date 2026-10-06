@@ -8,11 +8,61 @@ package whatsmeow
 
 import (
 	"context"
+	"time"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
+
+// Call signaling must not wait behind offline messages and media downloads.
+// One worker per connection preserves offer/accept/terminate ordering.
+func (cli *Client) callEventQueueLoop(evtCtx, connCtx context.Context, queue <-chan *waBinary.Node, closeWait chan struct{}) {
+	defer close(closeWait)
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case node := <-queue:
+			if connCtx.Err() != nil {
+				return
+			}
+			done := make(chan struct{})
+			go func() {
+				start := time.Now()
+				cli.nodeHandlers["call"](evtCtx, node)
+				close(done)
+				if duration := time.Since(start); duration > 5*time.Second {
+					cli.Log.Warnf("Call signaling handler took %s", duration)
+				}
+			}()
+			// Like the message queue, disconnect must not wait for user callbacks.
+			select {
+			case <-done:
+			case <-connCtx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (cli *Client) enqueueCallEvent(ctx context.Context, node *waBinary.Node, queue chan<- *waBinary.Node) {
+	if ctx.Err() != nil {
+		return
+	}
+	select {
+	case queue <- node:
+		return
+	case <-ctx.Done():
+		return
+	default:
+		cli.Log.Warnf("Call signaling queue is full; waiting to preserve event ordering")
+	}
+	select {
+	case queue <- node:
+	case <-ctx.Done():
+	}
+}
 
 func (cli *Client) handleCallEvent(ctx context.Context, node *waBinary.Node) {
 	defer cli.maybeDeferredAck(ctx, node)()

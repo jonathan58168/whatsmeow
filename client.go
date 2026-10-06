@@ -570,18 +570,26 @@ func (cli *Client) unlockedConnect(ctx context.Context) error {
 		fs.HTTPHeaders.Set("Origin", cli.MessengerConfig.BaseURL)
 	}
 	var queue chan *waBinary.Node
+	callQueue := make(chan *waBinary.Node, 256)
 	maps.Copy(fs.HTTPHeaders, cli.WebSocketHeaders)
 	if err := fs.Connect(ctx); err != nil {
 		fs.Close(0)
 		return err
-	} else if queue, err = cli.doHandshake(fs, *keys.NewKeyPair()); err != nil {
+	} else if queue, err = cli.doHandshake(fs, *keys.NewKeyPair(), callQueue); err != nil {
 		fs.Close(0)
 		return fmt.Errorf("noise handshake failed: %w", err)
 	}
 	closeWait := make(chan struct{})
 	cli.handlerQueueWait = closeWait
 	go cli.keepAliveLoop(ctx, fs.Context())
-	go cli.handlerQueueLoop(ctx, fs.Context(), queue, closeWait)
+	messageWait, callWait := make(chan struct{}), make(chan struct{})
+	go cli.handlerQueueLoop(ctx, fs.Context(), queue, messageWait)
+	go cli.callEventQueueLoop(ctx, fs.Context(), callQueue, callWait)
+	go func() {
+		<-messageWait
+		<-callWait
+		close(closeWait)
+	}()
 	return nil
 }
 
@@ -845,13 +853,17 @@ func (cli *Client) RemoveEventHandlers() {
 	cli.eventHandlersLock.Unlock()
 }
 
-func (cli *Client) makeFrameHandler(queue chan *waBinary.Node) func(ctx context.Context, data []byte) {
+func (cli *Client) makeFrameHandler(queue chan *waBinary.Node, callQueues ...chan *waBinary.Node) func(ctx context.Context, data []byte) {
 	return func(ctx context.Context, data []byte) {
-		cli.handleFrame(ctx, data, queue)
+		cli.handleFrame(ctx, data, queue, callQueues...)
 	}
 }
 
-func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node) {
+func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node, callQueues ...chan *waBinary.Node) {
+	var callQueue chan *waBinary.Node
+	if len(callQueues) > 0 {
+		callQueue = callQueues[0]
+	}
 	decompressed, err := waBinary.Unpack(data)
 	if err != nil {
 		cli.Log.Warnf("Failed to decompress frame: %v", err)
@@ -872,6 +884,8 @@ func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waB
 		// TODO should we do something else?
 	} else if cli.receiveResponse(ctx, node) {
 		// handled
+	} else if node.Tag == "call" && callQueue != nil {
+		cli.enqueueCallEvent(ctx, node, callQueue)
 	} else if _, ok := cli.nodeHandlers[node.Tag]; ok {
 		select {
 		case queue <- node:
