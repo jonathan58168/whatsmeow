@@ -5,6 +5,7 @@ import (
 
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -32,6 +33,54 @@ func TestCustomButtonsAndListsKeepBusinessAttributes(t *testing.T) {
 				if len(children) != 1 || children[0].Tag != tc.name || children[0].Attrs["type"] != tc.kind {
 					t.Fatal("button/list business node changed")
 				}
+			}
+		})
+	}
+}
+
+func TestCopyButtonPrivateMarkerIsScopedAndNotDuplicated(t *testing.T) {
+	copyMessage := &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
+		{Name: proto.String("cta_copy"), ButtonParamsJSON: proto.String(`{"display_text":"Copy","copy_code":"123456"}`)},
+	}}}}}
+	for _, tc := range []struct {
+		name    string
+		server  string
+		message *waE2E.Message
+		extra   *waBinary.Node
+		want    int
+	}{
+		{"phone", types.DefaultUserServer, copyMessage, nil, 1},
+		{"lid", types.HiddenUserServer, copyMessage, nil, 1},
+		{"wrapped", types.HiddenUserServer, &waE2E.Message{ViewOnceMessage: &waE2E.FutureProofMessage{Message: copyMessage}}, nil, 1},
+		{"group", types.GroupServer, copyMessage, nil, 0},
+		{"newsletter", types.NewsletterServer, copyMessage, nil, 0},
+		{"text", types.DefaultUserServer, &waE2E.Message{Conversation: proto.String("text")}, nil, 0},
+		{"reply", types.DefaultUserServer, &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{Name: proto.String("quick_reply")}}}}}}, nil, 0},
+		{"existing", types.DefaultUserServer, copyMessage, &waBinary.Node{Tag: "bot", Attrs: waBinary.Attrs{"biz_bot": "1"}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := proto.Clone(tc.message)
+			content := (&Client{}).getMessageContent(waBinary.Node{Tag: "enc"}, tc.message, waBinary.Attrs{"to": types.NewJID("123", tc.server)}, false, nodeExtraParams{botNode: tc.extra})
+			bots, biz := 0, 0
+			for _, node := range content {
+				if node.Tag == "bot" {
+					bots++
+					if node.Attrs["biz_bot"] != "1" {
+						t.Fatal("invalid marker")
+					}
+				}
+				if node.Tag == "biz" {
+					biz++
+				}
+			}
+			if bots != tc.want {
+				t.Fatalf("got %d bot nodes, want %d", bots, tc.want)
+			}
+			if hasCopyButton(tc.message) && biz != 1 {
+				t.Fatalf("expected one business node, got %d", biz)
+			}
+			if !proto.Equal(before, tc.message) {
+				t.Fatal("source message modified")
 			}
 		})
 	}
