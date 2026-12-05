@@ -1157,18 +1157,6 @@ func (cli *Client) getMessageContent(
 
 	if nativeFlowNode, ok := getNativeFlowBizNode(message); ok {
 		content = append(content, nativeFlowNode)
-		if to, ok := msgAttrs["to"].(types.JID); ok && (to.Server == types.DefaultUserServer || to.Server == types.HiddenUserServer) && hasCopyButton(message) {
-			hasBot := false
-			for _, node := range content {
-				if node.Tag == "bot" {
-					hasBot = true
-					break
-				}
-			}
-			if !hasBot {
-				content = append(content, waBinary.Node{Tag: "bot", Attrs: waBinary.Attrs{"biz_bot": "1"}})
-			}
-		}
 	} else if buttonType := getButtonTypeFromMessage(message); buttonType != "" {
 		content = append(content, waBinary.Node{
 			Tag: "biz",
@@ -1200,6 +1188,10 @@ func getNativeFlowBizNode(msg *waE2E.Message) (waBinary.Node, bool) {
 	if interactive == nil || interactive.GetNativeFlowMessage() == nil {
 		return waBinary.Node{}, false
 	}
+	buttons := interactive.GetNativeFlowMessage().GetButtons()
+	if len(buttons) == 1 && buttons[0].GetName() == "payment_info" {
+		return waBinary.Node{Tag: "biz", Attrs: waBinary.Attrs{"native_flow_name": "payment_info"}}, true
+	}
 
 	return waBinary.Node{
 		Tag: "biz",
@@ -1218,20 +1210,6 @@ func getNativeFlowBizNode(msg *waE2E.Message) (waBinary.Node, bool) {
 			}},
 		}},
 	}, true
-}
-
-// Keep the extra private-chat marker scoped to copy actions, not all buttons.
-func hasCopyButton(msg *waE2E.Message) bool {
-	if msg == nil {
-		return false
-	}
-	msg = events.UnwrapMessage(msg)
-	for _, button := range msg.GetInteractiveMessage().GetNativeFlowMessage().GetButtons() {
-		if button.GetName() == "cta_copy" {
-			return true
-		}
-	}
-	return false
 }
 
 func (cli *Client) prepareMessageNode(

@@ -9,6 +9,34 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestPixCardUsesIsolatedPaymentBusinessNode(t *testing.T) {
+	message := &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{
+		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{Name: proto.String("payment_info")}},
+			},
+		},
+	}}
+	for _, msg := range []*waE2E.Message{message, {ViewOnceMessage: &waE2E.FutureProofMessage{Message: message}}} {
+		content := (&Client{}).getMessageContent(waBinary.Node{Tag: "enc"}, msg, waBinary.Attrs{}, false, nodeExtraParams{})
+		count := 0
+		for _, node := range content {
+			if node.Tag == "biz" {
+				count++
+				if node.Attrs["native_flow_name"] != "payment_info" || len(node.GetChildren()) != 0 {
+					t.Fatal("Pix must use its own payment business metadata")
+				}
+			}
+			if node.Tag == "bot" {
+				t.Fatal("Pix must not inject a bot marker")
+			}
+		}
+		if count != 1 {
+			t.Fatalf("expected exactly one Pix business node, got %d", count)
+		}
+	}
+}
+
 func TestCustomButtonsAndListsKeepBusinessAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -38,7 +66,7 @@ func TestCustomButtonsAndListsKeepBusinessAttributes(t *testing.T) {
 	}
 }
 
-func TestCopyButtonPrivateMarkerIsScopedAndNotDuplicated(t *testing.T) {
+func TestCopyButtonDoesNotInjectUnverifiedBotMarker(t *testing.T) {
 	copyMessage := &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{
 		{Name: proto.String("cta_copy"), ButtonParamsJSON: proto.String(`{"display_text":"Copy","copy_code":"123456"}`)},
 	}}}}}
@@ -49,9 +77,9 @@ func TestCopyButtonPrivateMarkerIsScopedAndNotDuplicated(t *testing.T) {
 		extra   *waBinary.Node
 		want    int
 	}{
-		{"phone", types.DefaultUserServer, copyMessage, nil, 1},
-		{"lid", types.HiddenUserServer, copyMessage, nil, 1},
-		{"wrapped", types.HiddenUserServer, &waE2E.Message{ViewOnceMessage: &waE2E.FutureProofMessage{Message: copyMessage}}, nil, 1},
+		{"phone", types.DefaultUserServer, copyMessage, nil, 0},
+		{"lid", types.HiddenUserServer, copyMessage, nil, 0},
+		{"wrapped", types.HiddenUserServer, &waE2E.Message{ViewOnceMessage: &waE2E.FutureProofMessage{Message: copyMessage}}, nil, 0},
 		{"group", types.GroupServer, copyMessage, nil, 0},
 		{"newsletter", types.NewsletterServer, copyMessage, nil, 0},
 		{"text", types.DefaultUserServer, &waE2E.Message{Conversation: proto.String("text")}, nil, 0},
@@ -76,7 +104,7 @@ func TestCopyButtonPrivateMarkerIsScopedAndNotDuplicated(t *testing.T) {
 			if bots != tc.want {
 				t.Fatalf("got %d bot nodes, want %d", bots, tc.want)
 			}
-			if hasCopyButton(tc.message) && biz != 1 {
+			if needsBizNode(tc.message) && biz != 1 {
 				t.Fatalf("expected one business node, got %d", biz)
 			}
 			if !proto.Equal(before, tc.message) {
@@ -119,5 +147,48 @@ func TestCustomNativeFlowAndCarouselSurviveProtocolUpdate(t *testing.T) {
 	}
 	if !needsBizNode(&decoded) || len(decoded.GetInteractiveMessage().GetCarouselMessage().GetCards()) != 1 || !proto.Equal(carousel, &decoded) {
 		t.Fatal("carousel protocol changed")
+	}
+}
+
+func TestCopyMessagesKeepAcceptedMixedFlowWithoutBot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		server  string
+		buttons []string
+		want    string
+	}{
+		{"copy_phone", types.DefaultUserServer, []string{"cta_copy"}, "mixed"},
+		{"copy_lid", types.HiddenUserServer, []string{"cta_copy"}, "mixed"},
+		{"two_copy", types.DefaultUserServer, []string{"cta_copy", "cta_copy"}, "mixed"},
+		{"reply", types.DefaultUserServer, []string{"quick_reply"}, "mixed"},
+		{"url", types.DefaultUserServer, []string{"cta_url"}, "mixed"},
+		{"mixed", types.DefaultUserServer, []string{"cta_copy", "quick_reply"}, "mixed"},
+		{"url_copy", types.DefaultUserServer, []string{"cta_url", "cta_copy"}, "mixed"},
+		{"group", types.GroupServer, []string{"cta_copy"}, "mixed"},
+		{"newsletter", types.NewsletterServer, []string{"cta_copy"}, "mixed"},
+		{"empty", types.DefaultUserServer, nil, "mixed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flow := &waE2E.InteractiveMessage_NativeFlowMessage{}
+			for _, name := range tc.buttons {
+				flow.Buttons = append(flow.Buttons, &waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{Name: proto.String(name)})
+			}
+			message := &waE2E.Message{InteractiveMessage: &waE2E.InteractiveMessage{InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{NativeFlowMessage: flow}}}
+			for _, wrapped := range []*waE2E.Message{message, {ViewOnceMessage: &waE2E.FutureProofMessage{Message: message}}, {EphemeralMessage: &waE2E.FutureProofMessage{Message: message}}} {
+				before := proto.Clone(wrapped)
+				content := (&Client{}).getMessageContent(waBinary.Node{Tag: "enc"}, wrapped, waBinary.Attrs{"to": types.NewJID("123", tc.server)}, false, nodeExtraParams{})
+				if len(content) != 2 || content[1].Tag != "biz" {
+					t.Fatal("unexpected extra nodes")
+				}
+				interactive := content[1].GetChildren()
+				native := interactive[0].GetChildren()
+				if native[0].Attrs["name"] != tc.want || native[0].Attrs["v"] != "9" {
+					t.Fatalf("unexpected native flow: %v", native[0].Attrs)
+				}
+				if !proto.Equal(before, wrapped) {
+					t.Fatal("message contents were changed")
+				}
+			}
+		})
 	}
 }
